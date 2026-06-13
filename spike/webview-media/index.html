@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Media spike — screen + system audio + HW encode + telemetry</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 0; background: #14161a; color: #e6e6e6; }
+  header { padding: 16px 20px; background: #1c1f26; border-bottom: 1px solid #2a2e37; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  header p { margin: 0; color: #9aa0aa; font-size: 12px; }
+  main { display: grid; grid-template-columns: 360px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+  .card { background: #1c1f26; border: 1px solid #2a2e37; border-radius: 8px; padding: 14px; margin-bottom: 16px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #9aa0aa; margin: 0 0 10px; }
+  label { display: block; font-size: 12px; color: #c2c7d0; margin: 8px 0 2px; }
+  select, input { width: 100%; box-sizing: border-box; background: #0f1115; color: #e6e6e6; border: 1px solid #343a45; border-radius: 6px; padding: 6px 8px; }
+  button { cursor: pointer; background: #3b6ef0; color: #fff; border: 0; border-radius: 6px; padding: 9px 12px; font-weight: 600; margin: 6px 6px 0 0; }
+  button.secondary { background: #2a2e37; }
+  button:disabled { opacity: .45; cursor: default; }
+  video { width: 100%; background: #000; border-radius: 6px; }
+  .meter { height: 12px; background: #0f1115; border: 1px solid #343a45; border-radius: 6px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: linear-gradient(90deg,#3bd07a,#e0c93b,#e05b3b); transition: width .08s linear; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td { padding: 3px 6px; border-bottom: 1px solid #23272f; }
+  td:first-child { color: #9aa0aa; white-space: nowrap; }
+  td:last-child { font-variant-numeric: tabular-nums; }
+  .verdict li { margin: 4px 0; }
+  .pill { display: inline-block; min-width: 14px; text-align: center; }
+  .ok { color: #3bd07a; } .bad { color: #e05b3b; } .unknown { color: #9aa0aa; }
+  code { background: #0f1115; padding: 1px 5px; border-radius: 4px; }
+  .note { color: #9aa0aa; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Media capability spike</h1>
+  <p>Open this in <b>Microsoft Edge</b> (same Chromium engine WebView2 embeds). Share your <b>entire screen</b> and tick <b>"Share system audio"</b>. Play game/music audio to test capture. Goal: confirm system-audio capture + hardware encoding + per-codec telemetry.</p>
+</header>
+
+<main>
+  <div>
+    <div class="card">
+      <h2>1 · Capture</h2>
+      <button id="btnDisplay">Share screen + system audio</button>
+      <button id="btnMic" class="secondary">Add mic</button>
+      <label>System-audio input level (play game/music to test)</label>
+      <div class="meter"><div id="audioLevel"></div></div>
+      <p id="captureInfo" class="note">No capture yet.</p>
+    </div>
+
+    <div class="card">
+      <h2>2 · Sender controls</h2>
+      <label for="codec">Codec preference</label>
+      <select id="codec"></select>
+      <label for="bitrate">Max bitrate (Mbps)</label>
+      <input id="bitrate" type="number" value="15" min="1" max="100" step="1" />
+      <label for="fps">Max frame rate</label>
+      <input id="fps" type="number" value="60" min="5" max="144" step="1" />
+      <label for="scale">Resolution scale-down (1 = full)</label>
+      <input id="scale" type="number" value="1" min="1" max="4" step="0.5" />
+      <button id="btnStart" disabled>Start loopback stream</button>
+      <button id="btnApply" class="secondary" disabled>Apply controls live</button>
+      <button id="btnStop" class="secondary" disabled>Stop</button>
+      <p class="note">Loopback = sender PC ↔ receiver PC in this page, so getStats() reports the real encoder/bitrate/fps the broadcast path would use.</p>
+    </div>
+
+    <div class="card verdict">
+      <h2>3 · Verdict</h2>
+      <ul style="padding-left: 18px; margin: 0;">
+        <li><span id="vSysAudio" class="pill unknown">?</span> System audio captured</li>
+        <li><span id="vCodec" class="pill unknown">?</span> Negotiated requested codec</li>
+        <li><span id="vHw" class="pill unknown">?</span> Hardware encoder in use</li>
+        <li><span id="vStats" class="pill unknown">?</span> Telemetry (RTT/bitrate/fps) available</li>
+      </ul>
+      <p class="note" id="verdictNote" style="margin-top:10px;">Run the steps above, then copy the stats below back to the chat.</p>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>Received stream (loopback)</h2>
+      <video id="remote" autoplay playsinline controls muted></video>
+      <p class="note">Unmute to confirm system audio plays through. Muted by default to avoid feedback.</p>
+    </div>
+    <div class="card">
+      <h2>Live telemetry — getStats()</h2>
+      <table id="stats"><tbody><tr><td>—</td><td>start a stream</td></tr></tbody></table>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let displayStream = null, micStream = null, audioCtx = null, levelRAF = null;
+let pcSend = null, pcRecv = null, videoSender = null, statsTimer = null;
+
+// ---- Populate codec dropdown from the engine's actual send capabilities ----
+function populateCodecs() {
+  const sel = $("codec");
+  const caps = RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities("video");
+  const seen = new Set();
+  const wanted = [];
+  if (caps) {
+    for (const c of caps.codecs) {
+      const mt = c.mimeType.toLowerCase();
+      if (mt.endsWith("/rtx") || mt.endsWith("/red") || mt.endsWith("/ulpfec")) continue;
+      if (seen.has(c.mimeType)) continue;
+      seen.add(c.mimeType);
+      wanted.push(c.mimeType);
+    }
+  }
+  if (!wanted.length) wanted.push("(no video send capabilities reported)");
+  for (const mt of wanted) {
+    const o = document.createElement("option");
+    o.value = mt; o.textContent = mt.replace("video/", "");
+    sel.appendChild(o);
+  }
+  // Prefer H264 first (broadest HW-encode support) if present.
+  const h264 = [...sel.options].findIndex(o => o.value.toLowerCase() === "video/h264");
+  if (h264 >= 0) sel.selectedIndex = h264;
+}
+populateCodecs();
+
+// ---- Capture ----
+$("btnDisplay").onclick = async () => {
+  try {
+    displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 60 },
+      audio: true,
+      systemAudio: "include",        // Chromium hint to offer system-audio
+      surfaceSwitching: "include",
+    });
+  } catch (e) {
+    $("captureInfo").innerHTML = '<span class="bad">getDisplayMedia failed: ' + e.name + " — " + e.message + "</span>";
+    return;
+  }
+  const v = displayStream.getVideoTracks()[0];
+  const a = displayStream.getAudioTracks()[0];
+  const s = v && v.getSettings ? v.getSettings() : {};
+  $("captureInfo").innerHTML =
+    "video: " + (v ? (s.width + "×" + s.height + " @" + Math.round(s.frameRate||0) + "fps") : "none") +
+    "<br>system audio track: " + (a ? '<span class="ok">present — ' + (a.label||"") + "</span>"
+                                    : '<span class="bad">NONE (did you tick \"Share system audio\"?)</span>");
+  setVerdict("vSysAudio", !!a);
+  if (a) startLevelMeter(a);
+  $("btnStart").disabled = false;
+  v && v.addEventListener("ended", stopAll);
+};
+
+$("btnMic").onclick = async () => {
+  try { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) { alert("getUserMedia(mic) failed: " + e.message); return; }
+  $("btnMic").textContent = "Mic added ✓";
+  $("btnMic").disabled = true;
+};
+
+function startLevelMeter(track) {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
+  const an = audioCtx.createAnalyser(); an.fftSize = 512;
+  src.connect(an);
+  const buf = new Uint8Array(an.frequencyBinCount);
+  const tick = () => {
+    an.getByteTimeDomainData(buf);
+    let peak = 0;
+    for (const x of buf) peak = Math.max(peak, Math.abs(x - 128));
+    $("audioLevel").style.width = Math.min(100, (peak / 128) * 140) + "%";
+    levelRAF = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+// ---- Loopback streaming with selected sender controls ----
+$("btnStart").onclick = async () => {
+  if (!displayStream) return;
+  pcSend = new RTCPeerConnection();
+  pcRecv = new RTCPeerConnection();
+  pcSend.onicecandidate = e => e.candidate && pcRecv.addIceCandidate(e.candidate);
+  pcRecv.onicecandidate = e => e.candidate && pcSend.addIceCandidate(e.candidate);
+
+  const remote = new MediaStream();
+  pcRecv.ontrack = e => { remote.addTrack(e.track); $("remote").srcObject = remote; };
+
+  // Combine display video + (mic or system) audio into the send.
+  const tracks = [...displayStream.getVideoTracks()];
+  const audioTrack = (micStream && micStream.getAudioTracks()[0]) || displayStream.getAudioTracks()[0];
+  if (audioTrack) tracks.push(audioTrack);
+
+  const sendStream = new MediaStream(tracks);
+  for (const t of tracks) pcSend.addTrack(t, sendStream);
+
+  // Apply codec preference to the video transceiver BEFORE negotiation.
+  const vt = pcSend.getTransceivers().find(t => t.sender && t.sender.track && t.sender.track.kind === "video");
+  videoSender = vt ? vt.sender : null;
+  const chosen = $("codec").value.toLowerCase();
+  if (vt && vt.setCodecPreferences && RTCRtpReceiver.getCapabilities) {
+    const all = RTCRtpReceiver.getCapabilities("video").codecs;
+    const pref = all.filter(c => c.mimeType.toLowerCase() === chosen);
+    const rest = all.filter(c => c.mimeType.toLowerCase() !== chosen);
+    if (pref.length) { try { vt.setCodecPreferences([...pref, ...rest]); } catch (e) { console.warn(e); } }
+  }
+
+  const offer = await pcSend.createOffer();
+  await pcSend.setLocalDescription(offer);
+  await pcRecv.setRemoteDescription(offer);
+  const answer = await pcRecv.createAnswer();
+  await pcRecv.setLocalDescription(answer);
+  await pcSend.setRemoteDescription(answer);
+
+  await applyControls();
+  $("btnStart").disabled = true; $("btnApply").disabled = false; $("btnStop").disabled = false;
+  statsTimer = setInterval(pollStats, 1000);
+};
+
+async function applyControls() {
+  if (!videoSender) return;
+  const params = videoSender.getParameters();
+  if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+  params.encodings[0].maxBitrate = Math.round(parseFloat($("bitrate").value) * 1e6);
+  params.encodings[0].maxFramerate = parseFloat($("fps").value);
+  params.encodings[0].scaleResolutionDownBy = Math.max(1, parseFloat($("scale").value));
+  params.degradationPreference = "maintain-framerate"; // gaming: keep fps, drop resolution
+  try { await videoSender.setParameters(params); } catch (e) { console.warn("setParameters", e); }
+}
+$("btnApply").onclick = applyControls;
+$("btnStop").onclick = stopAll;
+
+// ---- Telemetry ----
+const SW_HINTS = ["libvpx", "openh264", "libaom", "libx", "software"];
+async function pollStats() {
+  if (!pcSend) return;
+  const report = await pcSend.getStats();
+  let out = null, codecMime = null, rtt = null;
+  const codecsById = {};
+  report.forEach(s => { if (s.type === "codec") codecsById[s.id] = s; });
+  report.forEach(s => {
+    if (s.type === "outbound-rtp" && s.kind === "video") {
+      out = s;
+      if (s.codecId && codecsById[s.codecId]) codecMime = codecsById[s.codecId].mimeType;
+    }
+    if (s.type === "candidate-pair" && s.nominated && s.currentRoundTripTime != null) rtt = s.currentRoundTripTime;
+  });
+
+  const rows = [];
+  const put = (k, v) => rows.push("<tr><td>" + k + "</td><td>" + v + "</td></tr>");
+  if (out) {
+    const enc = out.encoderImplementation || "(not reported)";
+    const isSw = SW_HINTS.some(h => enc.toLowerCase().includes(h));
+    const hw = out.powerEfficientEncoder === true || (out.encoderImplementation && !isSw);
+    put("codec", codecMime || "?");
+    put("encoderImplementation", enc);
+    put("powerEfficientEncoder", out.powerEfficientEncoder);
+    put("bitrate (last 1s)", fmtRate(out));
+    put("framesPerSecond", out.framesPerSecond != null ? out.framesPerSecond : "?");
+    put("frameWidth×Height", (out.frameWidth||"?") + "×" + (out.frameHeight||"?"));
+    put("qualityLimitationReason", out.qualityLimitationReason || "?");
+    put("RTT (s)", rtt != null ? rtt.toFixed(4) : "?");
+    put("totalPacketSendDelay", out.totalPacketSendDelay != null ? out.totalPacketSendDelay.toFixed(3) : "?");
+    setVerdict("vCodec", codecMime && codecMime.toLowerCase() === $("codec").value.toLowerCase());
+    setVerdict("vHw", hw, out.encoderImplementation ? null : "unknown");
+    setVerdict("vStats", out.framesPerSecond != null && rtt != null);
+  } else {
+    put("status", "negotiating / no outbound video yet");
+  }
+  $("stats").innerHTML = "<tbody>" + rows.join("") + "</tbody>";
+}
+
+let lastBytes = 0, lastTs = 0;
+function fmtRate(out) {
+  let r = "?";
+  if (out.timestamp && out.bytesSent != null) {
+    if (lastTs) {
+      const bps = (out.bytesSent - lastBytes) * 8 / ((out.timestamp - lastTs) / 1000);
+      r = (bps / 1e6).toFixed(2) + " Mbps";
+    }
+    lastBytes = out.bytesSent; lastTs = out.timestamp;
+  }
+  return r;
+}
+
+function setVerdict(id, ok, force) {
+  const el = $(id);
+  if (force === null) { el.className = "pill unknown"; el.textContent = "?"; return; }
+  el.className = "pill " + (ok ? "ok" : "bad");
+  el.textContent = ok ? "✓" : "✗";
+}
+
+function stopAll() {
+  if (statsTimer) clearInterval(statsTimer), statsTimer = null;
+  if (levelRAF) cancelAnimationFrame(levelRAF), levelRAF = null;
+  for (const s of [displayStream, micStream]) s && s.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close(), audioCtx = null;
+  if (pcSend) pcSend.close(), pcSend = null;
+  if (pcRecv) pcRecv.close(), pcRecv = null;
+  displayStream = micStream = videoSender = null;
+  $("btnStart").disabled = true; $("btnApply").disabled = true; $("btnStop").disabled = true;
+  $("audioLevel").style.width = "0";
+}
+</script>
+</body>
+</html>
