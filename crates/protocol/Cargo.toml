@@ -1,0 +1,10 @@
+[package]
+name = "p2pvc-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire types shared between the p2p-voicechats server and clients (REST DTOs + WebRTC signaling)."
+
+[dependencies]
+serde = { workspace = true }
+uuid = { workspace = true }
